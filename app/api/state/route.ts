@@ -11,7 +11,7 @@ function cors(r:Request,response:Response){
   response.headers.set('Access-Control-Allow-Origin',web)
   response.headers.set('Access-Control-Allow-Credentials','true')
   response.headers.set('Access-Control-Allow-Methods','GET, POST, OPTIONS')
-  response.headers.set('Access-Control-Allow-Headers','Content-Type')
+  response.headers.set('Access-Control-Allow-Headers','Content-Type, X-Briefly-Email')
  }
  return response
 }
@@ -28,13 +28,45 @@ async function googleSubject(token:string,clientId:string){
   return payload.sub&&payload.sub.length<=255?payload.sub:null
  }catch{return null}
 }
+let verifier:ReturnType<typeof createRemoteJWKSet>|undefined
+let authority=''
+function provider(){
+ const publicKey=env.CLERK_PUBLISHABLE_KEY||''
+ try{
+  if(!/^pk_(test|live)_[\w=-]+$/.test(publicKey))return null
+  const host=atob(publicKey.slice(8).replace(/-/g,'+').replace(/_/g,'/')).replace(/\$$/,'')
+  if(!/^[a-z0-9-]+(?:\.[a-z0-9-]+)+$/.test(host))return null
+  return {publicKey,issuer:'https://'+host}
+ }catch{return null}
+}
+async function emailIdentity(jwt:string){
+ const config=provider()
+ if(!config||!jwt||jwt.length>8000)return null
+ try{
+  const {issuer}=config
+  if(!verifier||authority!==issuer){
+   verifier=createRemoteJWKSet(new URL(issuer+'/.well-known/jwks.json'))
+   authority=issuer
+  }
+  const {payload}=await jwtVerify(jwt,verifier,{algorithms:['RS256'],issuer,
+   requiredClaims:['exp','iat','nbf','sub','sid','azp'],clockTolerance:5,maxTokenAge:'5m'})
+  if(payload.azp!==web||payload.sts==='pending'||!payload.sub?.startsWith('user_'))return null
+  return issuer+'/'+payload.sub
+ }catch{return null}
+}
 async function handle(r:Request){
  const sql=(s:string,...params:any[])=>env.DB.prepare(s).bind(...params)
  const clientId=env.GOOGLE_CLIENT_ID||''
- if(r.method==='GET'&&new URL(r.url).searchParams.get('google')==='config')return reply({clientId})
+ if(r.method==='GET'&&new URL(r.url).searchParams.get('google')==='config')return reply({clientId,email:provider()})
  let uid=r.headers.get('oai-authenticated-user-id')
  const token=r.headers.get('x-briefly-google')
- if(token!==null){
+ const emailToken=r.headers.get('x-briefly-email')
+ if(emailToken!==null){
+  const subject=await emailIdentity(emailToken)
+  if(!subject||token!==null)return reply({error:'Please sign in again.'},401)
+  const link:any=await sql('SELECT member FROM email_links WHERE subject=?',subject).first()
+  uid=link?.member||'email:'+subject
+ }else if(token!==null){
   const sub=await googleSubject(token,clientId)
   if(!sub)return reply({error:'Sign in with Google again.'},401)
   const link:any=await sql('SELECT member FROM google_links WHERE subject=?',sub).first()
@@ -57,6 +89,7 @@ async function handle(r:Request){
    const offers=await sql('SELECT o.job,o.rowid AS ref,o.price,o.note,m.name FROM offers o JOIN jobs j ON o.job=j.id JOIN members m ON m.uid=o.student WHERE j.owner=? AND j.stage=0',uid).all()
    for(const j of results){j.offers=offers.results.filter((x:any)=>x.job===j.id);if(j.offers.length)j.state=1}
   }
+  if(!emailToken)me.emailLinked=!!await sql('SELECT 1 FROM email_links WHERE member=?',uid).first()
   if(!token)me.linked=!!await sql('SELECT 1 FROM google_links WHERE member=?',uid).first()
   return reply({me,jobs:results})
  }
@@ -64,6 +97,13 @@ async function handle(r:Request){
  const body=await r.text()
  if(body.length>12000)return reply({},413)
  const f=JSON.parse(body),id=f.id,now=Date.now()
+ if(f.action==='linkEmail'){
+  if(!me||emailToken!==null||typeof f.credential!=='string'||(!token&&r.headers.get('origin')!==web))return reply({},403)
+  const subject=await emailIdentity(f.credential)
+  if(!subject)return reply({error:'Email verification expired. Please retry.'},403)
+  const linked=await sql('INSERT OR IGNORE INTO email_links(subject,member) SELECT ?,? WHERE NOT EXISTS(SELECT 1 FROM members WHERE uid=?)',subject,uid,'email:'+subject).run()
+  return linked.meta.changes?reply({ok:true}):reply({error:'This login already has a profile. No profiles were merged.'},409)
+ }
  if(f.action==='linkGoogle'){
   if(!me||token!==null||r.headers.get('origin')!==web||typeof f.credential!=='string')return reply({},403)
   const subject=await googleSubject(f.credential,clientId)

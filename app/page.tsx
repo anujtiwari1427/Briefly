@@ -11,6 +11,77 @@ const statuses=['Open','Bid sent','In progress','In review','Completed','Closed'
 const money=(v:number)=>'₹'+v.toLocaleString('en-IN',{maximumFractionDigits:2})
 const date=(d:number)=>new Date(d).toLocaleDateString('en-GB',{day:'numeric',month:'short'})
 function ago(t:number){let m=Math.floor((Date.now()-t)/60000);return m<1?'Just now':m<60?m+' min ago':m<1440?Math.floor(m/60)+' hr ago':Math.floor(m/1440)+' days ago'}
+let clerkBoot:Promise<any>|undefined
+function mailClient(){
+ return clerkBoot??= (async()=>{
+  const r=await fetch('/api/google?config=1',{cache:'no-store'})
+  if(!r.ok)throw Error()
+  const {email}=await r.json()
+  if(!email)return null
+  const script=(file:string)=>new Promise<void>((resolve,reject)=>{
+   const tag=document.createElement('script')
+   tag.crossOrigin='anonymous'
+   tag.src=email.issuer+'/npm/@clerk/'+file
+   tag.setAttribute('data-clerk-publishable-key',email.publicKey)
+   tag.onload=()=>resolve()
+   tag.onerror=()=>reject(new Error('Email sign-in unavailable'))
+   document.head.appendChild(tag)
+  })
+  await script('ui@1/dist/ui.browser.js')
+  await script('clerk-js@6/dist/clerk.browser.js')
+  const clerk=(window as any).Clerk
+  await clerk.load({ui:{ClerkUI:(window as any).__internal_ClerkUICtor}})
+  return clerk
+ })().catch(e=>{clerkBoot=undefined;throw e})
+}
+function usingMail(){return external&&localStorage.getItem('briefly-provider')==='email'}
+async function requestState(options:RequestInit){
+ if(!usingMail())return fetch(endpoint(),options)
+ const clerk=await mailClient()
+ const jwt=await clerk?.session?.getToken()
+ if(!jwt)return Response.json({error:'Sign in again.'},{status:401})
+ const headers=new Headers(options.headers)
+ headers.set('X-Briefly-Email',jwt)
+ return fetch(hosted+'/api/state',{...options,credentials:'omit',headers})
+}
+async function mailLogout(){
+ const clerk=await mailClient()
+ localStorage.removeItem('briefly-provider')
+ if(clerk?.session)await clerk.signOut({redirectUrl:web+'/'})
+ else location.replace('/')
+}
+function EmailLogin({link=false,onStart}:{link?:boolean,onStart?:()=>void}){
+ const [clerk,ready]=useState<any>(null),[failed,fail]=useState(false)
+ useEffect(()=>{
+  if(!external)return
+  let active=true
+  mailClient().then(c=>{if(active&&c)ready(c)}).catch(()=>{if(active)fail(true)})
+  return ()=>{active=false}
+ },[])
+ if(failed)return <p>Email sign-in is unavailable. Try again later.</p>
+ if(!clerk)return null
+ async function start(){
+  try{
+   if(!clerk.session){
+    const redirect=web+'/?email-login='+(link?'link':'continue')
+    onStart?.();clerk.openSignIn({withSignUp:true,forceRedirectUrl:redirect,signUpForceRedirectUrl:redirect})
+    return
+   }
+   if(link){
+    if(!confirm('Link '+(clerk.user?.primaryEmailAddress?.emailAddress||'this email')+' to your current profile and allow it to access your assignments?'))return
+    const credential=await clerk.session.getToken()
+    const response=await requestState({method:'POST',credentials:'include',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'linkEmail',credential})})
+    if(!response.ok){alert((await response.json()).error||'Could not link this email.');return}
+    await clerk.signOut({redirectUrl:web+'/'})
+   }else{
+    localStorage.setItem('briefly-provider','email')
+    location.replace('/')
+   }
+  }catch{fail(true)}
+ }
+ return <div><button type="button" className={link?'link':'primary'} onClick={start}>{link?'Link email login':'Continue with email'}</button>
+ {!link&&<p>Enter the one-time code sent to your inbox. Existing members can link an email from their profile first.</p>}</div>
+}
 let sdk:Promise<any>|undefined
 function googleSdk(){
  return sdk??=new Promise((resolve,reject)=>{
@@ -69,10 +140,10 @@ function toast(t:string){tell(t);clearTimeout(timer.current);timer.current=setTi
 const client=me?.role==='Client'
 async function load(){
  const seq=++version.current
- try{const r=await fetch(endpoint(),{credentials:'include',cache:'no-store'})
+ try{const r=await requestState({credentials:'include',cache:'no-store'})
  if(seq!==version.current)return
  if(r.status===401){
- if(usingGoogle()){localStorage.removeItem('briefly-provider');show('')}
+ if(usingGoogle()||usingMail()){localStorage.removeItem('briefly-provider');show('')}
  if(external&&location.search==='?signed-in'){location.replace(hosted+'/');return}
  logout(true);set([]);account(undefined);return}
  if(!r.ok)throw Error()
@@ -86,12 +157,27 @@ async function load(){
  if(external&&!me){logout(true);account(undefined);set([])}
  error(true)}
 }
-useEffect(()=>{load();let tick=setInterval(()=>{if(!document.hidden)load()},20000);return ()=>clearInterval(tick)},[])
-useEffect(()=>{if(modal)dialog.current?.showModal();else dialog.current?.close()},[modal])
+useEffect(()=>{
+ async function init(){
+  if(external&&location.search.startsWith('?email-login=')){
+   const link=location.search==='?email-login=link'
+   history.replaceState(null,'','/')
+   try{
+    const c=await mailClient()
+    if(c?.session){
+     if(link)show('profile')
+     else localStorage.setItem('briefly-provider','email')
+    }
+   }catch{toast('Please try email sign-in again.')}
+  }
+  await load()
+ }
+ init();let tick=setInterval(()=>{if(!document.hidden)load()},20000);return ()=>clearInterval(tick)},[])
+useEffect(()=>{if(modal&&me)dialog.current?.showModal();else dialog.current?.close()},[modal,!!me])
 async function act(action:string,body:any,message:string,close=true){
  if(busy)return
  wait(true)
- try{const r=await fetch(endpoint(),{credentials:'include',method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({...body,action})})
+ try{const r=await requestState({credentials:'include',method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({...body,action})})
  if(!r.ok){alert((await r.json()).error||'Please sign in again.');await load();return}
  if(close)show('')
  if(action==='post')go(0)
@@ -119,7 +205,7 @@ function submit(e:any){
  if(client&&j.state===3)act('approve',{id},'Approved · Final half recorded')
 }
 if(!me)return <main className="wrap entry"><div className="brand"><img src="/favicon.svg" alt=""/>Briefly</div><section className="hero"><h1>{guest?'Find your next project':me===null?'Create your profile':'Briefly'}</h1><p>{guest?'Connect with students, post assignments and manage work.':me===null?'Choose how you’ll use Briefly.':'Assignment marketplace'}</p></section>
-<article className="panel">{guest?<><h2>Sign in to Briefly</h2><GoogleButton/><p>Use your existing ChatGPT account or choose Google on the ChatGPT sign-in screen.</p><a className="primary" target="_top" href={external?hosted+'/signin-with-chatgpt?return_to=%2F%3Freturn-vercel':'/signin-with-chatgpt?return_to=/'}>Sign in with ChatGPT</a>{external&&<a href={hosted+'/'}>Open marketplace directly</a>}</>:problem?<button onClick={load}>Connection failed. Retry</button>:me===null?<><form onSubmit={e=>{e.preventDefault();const f=new FormData(e.currentTarget);act('join',Object.fromEntries(f),'Profile created')}}><h2>Join the marketplace</h2><label>Display name<input required maxLength={50} name="name" placeholder="Name visible to other members"/></label><label>Account type<select name="role" required defaultValue=""><option disabled value="">Select your role</option><option value="Student">Student — bid on assignments</option><option value="Client">Client — post assignments</option></select></label><p>Each sign-in has one permanent role. Payments are simulated. Keep private details out of project listings.</p><button className="primary" disabled={busy}>Create account</button></form>{usingGoogle()?<button className="link" onClick={googleLogout}>Use another account</button>:<><a href={api+'/signout-with-chatgpt?return_to=/'} target="_top">Use another account</a></>}</>:<p>Checking your account…</p>}</article></main>
+<article className="panel">{guest?<><h2>Sign in to Briefly</h2><EmailLogin/><GoogleButton/><p>Use your existing ChatGPT account or choose Google on the ChatGPT sign-in screen.</p><a className="primary" target="_top" href={external?hosted+'/signin-with-chatgpt?return_to=%2F%3Freturn-vercel':'/signin-with-chatgpt?return_to=/'}>Sign in with ChatGPT</a>{external&&<a href={hosted+'/'}>Open marketplace directly</a>}</>:problem?<button onClick={load}>Connection failed. Retry</button>:me===null?<><form onSubmit={e=>{e.preventDefault();const f=new FormData(e.currentTarget);act('join',Object.fromEntries(f),'Profile created')}}><h2>Join the marketplace</h2><label>Display name<input required maxLength={50} name="name" placeholder="Name visible to other members"/></label><label>Account type<select name="role" required defaultValue=""><option disabled value="">Select your role</option><option value="Student">Student — bid on assignments</option><option value="Client">Client — post assignments</option></select></label><p>Each sign-in has one permanent role. Payments are simulated. Keep private details out of project listings.</p><button className="primary" disabled={busy}>Create account</button></form>{usingMail()?<button className="link" onClick={mailLogout}>Use another account</button>:usingGoogle()?<button className="link" onClick={googleLogout}>Use another account</button>:<><a href={api+'/signout-with-chatgpt?return_to=/'} target="_top">Use another account</a></>}</>:<p>Checking your account…</p>}</article></main>
 return <>
 <header><div className="wrap bar"><div className="brand"><img src="/favicon.svg" alt=""/>Briefly</div>
 <nav>{tabs.map((t,i)=><button key={t} className={tab===i?'active':''} onClick={()=>go(i)}>{t}</button>)}</nav>
@@ -139,7 +225,7 @@ return <>
 <section><h2>Learning resources</h2><a href="https://www.skillindiadigital.gov.in/" target="_blank" rel="noreferrer"><BookMarked size={18}/>Skill India Digital Hub</a></section></aside></div>
 <footer>Briefly · Shared marketplace · Payments are simulated</footer></main>
 <dialog ref={dialog} onCancel={()=>show('')} onClick={e=>{if(e.target===dialog.current)show('')}}><div className="panel" key={modal}><button aria-label="Close" className="close" onClick={()=>show('')}><X/></button>
-{modal==='profile'&&<><h2>{me.name}</h2><p>{me.role} account</p><p>Payments are simulated. No funds are transferred.</p>{usingGoogle()?<button className="link" onClick={googleLogout}>Sign out</button>:<>{me.linked?<p>Google account linked</p>:<GoogleButton link/>}<a href={api+'/signout-with-chatgpt?return_to=/'} target="_top">Sign out</a></>}</>}
+{modal==='profile'&&<><h2>{me.name}</h2><p>{me.role} account</p>{!usingMail()&&(me.emailLinked?<p>Email login linked</p>:<EmailLogin link onStart={()=>show("")}/>)}<p>Payments are simulated. No funds are transferred.</p>{usingMail()?<button className="link" onClick={mailLogout}>Sign out</button>:usingGoogle()?<button className="link" onClick={googleLogout}>Sign out</button>:<>{me.linked?<p>Google account linked</p>:<GoogleButton link/>}<a href={api+'/signout-with-chatgpt?return_to=/'} target="_top">Sign out</a></>}</>}
 {modal==='alerts'&&<><h2>Notifications</h2>{work.concat(jobs.filter(x=>x.state===1)).map(x=><button className="stat" key={x.id} onClick={()=>open(x)}>{x.title} · {x.state===1?'Bid pending':'Due '+date(x.due)}</button>)}{!jobs.some(x=>x.state>0&&x.state<4)&&<p>You're all caught up.</p>}</>}
 {modal==='wallet'&&<><h2>Earnings · {money(total)}</h2><p>Simulated payments</p>{jobs.filter(x=>x.state>=2).map(x=><button key={x.id} className="stat" onClick={()=>open(x)}>{x.title}<b>{money(x.bid*(x.state===4?1:.5))}</b></button>)}</>}
 <form onSubmit={submit}>

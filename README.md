@@ -19,3 +19,9 @@ Vercel runs the React interface built by node vercel-build.mjs. The production o
 ## Direct Google sign-in
 
 Register a Google Web application client with https://briefly-campus-1427.vercel.app as an authorized JavaScript origin. Set GOOGLE_CLIENT_ID on the marketplace Worker and redeploy the Worker. No client secret is used. The direct button appears only when configured. The Vercel function forwards the Google ID token to the Worker for verification. Sign-in lasts up to one hour. Existing ChatGPT users should link Google from their account before creating a separate profile. No automatic email matching is performed.
+
+## Passwordless email
+
+In the Briefly Clerk application, require email verification on registration, enable email verification codes for both sign-in and sign-up, and disable password requirements for passwordless onboarding. Allow the Vercel production domain and configure its redirect URLs. Set CLERK_PUBLISHABLE_KEY on the marketplace Worker and deploy it. No Clerk secret key is needed. Use a production instance for real users.
+
+Clerk handles email delivery, code entry, resend and session renewal. The marketplace validates session signatures, issuer, authorized party, status and expiry. Existing members can link their verified login from the profile menu. Test with a real mailbox before launch.
