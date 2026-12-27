@@ -1,0 +1,1 @@
+CREATE TABLE boards (owner TEXT PRIMARY KEY, data TEXT NOT NULL, version INTEGER NOT NULL);
