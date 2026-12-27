@@ -11,6 +11,57 @@ const statuses=['Open','Bid sent','In progress','In review','Completed','Closed'
 const money=(v:number)=>'₹'+v.toLocaleString('en-IN',{maximumFractionDigits:2})
 const date=(d:number)=>new Date(d).toLocaleDateString('en-GB',{day:'numeric',month:'short'})
 function ago(t:number){let m=Math.floor((Date.now()-t)/60000);return m<1?'Just now':m<60?m+' min ago':m<1440?Math.floor(m/60)+' hr ago':Math.floor(m/1440)+' days ago'}
+let sdk:Promise<any>|undefined
+function googleSdk(){
+ return sdk??=new Promise((resolve,reject)=>{
+  const script=document.createElement('script')
+  script.src='https://accounts.google.com/gsi/client'
+  script.async=true
+  script.onload=()=>resolve((window as any).google.accounts.id)
+  script.onerror=()=>{sdk=undefined;reject(new Error('Google sign-in unavailable'))}
+  document.head.appendChild(script)
+ })
+}
+function GoogleButton({link=false}:{link?:boolean}){
+ const slot=useRef<HTMLDivElement>(null)
+ const [enabled,enable]=useState(false),[message,say]=useState('')
+ useEffect(()=>{
+  if(!external)return
+  let active=true
+  async function start(){
+   try{
+    const {clientId}=await (await fetch('/api/google?config=1',{cache:'no-store'})).json()
+    if(!clientId||!active)return
+    enable(true)
+    const gis=await googleSdk()
+    if(!active||!slot.current)return
+    gis.initialize({client_id:clientId,auto_select:false,callback:async({credential}:{credential:string})=>{
+     if(!active)return
+     if(link&&!confirm('Allow this Google account to access your current Briefly profile, projects and bids?'))return
+     say('Verifying your Google account…')
+     try{
+      const r=await fetch(link?hosted+'/api/state':'/api/google',{method:'POST',credentials:'include',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:link?'linkGoogle':'login',credential})})
+      if(!r.ok){say((await r.json()).error||'Please try again.');return}
+      if(!link)localStorage.setItem('briefly-provider','google')
+      location.replace('/')
+     }catch{say('Could not connect. Please try again.')}
+    }})
+    gis.renderButton(slot.current,{type:'standard',theme:'outline',size:'large',text:'continue_with',width:Math.min(370,window.innerWidth-100)})
+   }catch{if(active)say('Google sign-in is temporarily unavailable.')}
+  }
+  start()
+  return ()=>{active=false}
+ },[link])
+ return <div>{enabled&&<p>{link?'Link Google to this profile':'Sign in directly with your Google account.'}</p>}<div ref={slot}/>{message&&<p role="status">{message}</p>}{enabled&&!link&&<p>Already have a Briefly profile? Sign in with ChatGPT first, then link Google from your profile.</p>}</div>
+}
+function usingGoogle(){return external&&localStorage.getItem('briefly-provider')==='google'}
+function endpoint(){return usingGoogle()?'/api/google':api+'/api/state'}
+async function googleLogout(){
+ const r=await fetch('/api/google',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'logout'})})
+ if(!r.ok){alert('Sign out failed. Please retry.');return}
+ localStorage.removeItem('briefly-provider')
+ location.replace('/')
+}
 export default function Page(){
 const [jobs,set]=useState<any[]>([]),[me,account]=useState<any>(undefined),[guest,logout]=useState(false),[problem,error]=useState(false),[tab,nav]=useState(0),[q,search]=useState(''),[cat,category]=useState('All subjects'),[sort,order]=useState('Newest'),[min,budget]=useState(0),[modal,show]=useState(''),[id,pick]=useState(0),[msg,tell]=useState(''),[busy,wait]=useState(false),[seen,read]=useState(false)
 const version=useRef(-1),dialog=useRef<HTMLDialogElement>(null),timer=useRef<any>(0)
@@ -18,9 +69,10 @@ function toast(t:string){tell(t);clearTimeout(timer.current);timer.current=setTi
 const client=me?.role==='Client'
 async function load(){
  const seq=++version.current
- try{const r=await fetch(api+'/api/state',{credentials:'include',cache:'no-store'})
+ try{const r=await fetch(endpoint(),{credentials:'include',cache:'no-store'})
  if(seq!==version.current)return
  if(r.status===401){
+ if(usingGoogle()){localStorage.removeItem('briefly-provider');show('')}
  if(external&&location.search==='?signed-in'){location.replace(hosted+'/');return}
  logout(true);set([]);account(undefined);return}
  if(!r.ok)throw Error()
@@ -39,7 +91,7 @@ useEffect(()=>{if(modal)dialog.current?.showModal();else dialog.current?.close()
 async function act(action:string,body:any,message:string,close=true){
  if(busy)return
  wait(true)
- try{const r=await fetch(api+'/api/state',{credentials:'include',method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({...body,action})})
+ try{const r=await fetch(endpoint(),{credentials:'include',method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({...body,action})})
  if(!r.ok){alert((await r.json()).error||'Please sign in again.');await load();return}
  if(close)show('')
  if(action==='post')go(0)
@@ -67,7 +119,7 @@ function submit(e:any){
  if(client&&j.state===3)act('approve',{id},'Approved · Final half recorded')
 }
 if(!me)return <main className="wrap entry"><div className="brand"><img src="/favicon.svg" alt=""/>Briefly</div><section className="hero"><h1>{guest?'Find your next project':me===null?'Create your profile':'Briefly'}</h1><p>{guest?'Connect with students, post assignments and manage work.':me===null?'Choose how you’ll use Briefly.':'Assignment marketplace'}</p></section>
-<article className="panel">{guest?<><h2>Sign in to Briefly</h2><p>Choose <b>Continue with Google</b> on the ChatGPT sign-in screen. You can also use your existing ChatGPT account.</p><a className="primary" target="_top" href={external?hosted+'/signin-with-chatgpt?return_to=%2F%3Freturn-vercel':'/signin-with-chatgpt?return_to=/'}>Sign in with ChatGPT</a>{external&&<a href={hosted+'/'}>Open marketplace directly</a>}</>:problem?<button onClick={load}>Connection failed. Retry</button>:me===null?<><form onSubmit={e=>{e.preventDefault();const f=new FormData(e.currentTarget);act('join',Object.fromEntries(f),'Profile created')}}><h2>Join the marketplace</h2><label>Display name<input required maxLength={50} name="name" placeholder="Name visible to other members"/></label><label>Account type<select name="role" required defaultValue=""><option disabled value="">Select your role</option><option value="Student">Student — bid on assignments</option><option value="Client">Client — post assignments</option></select></label><p>Each sign-in has one permanent role. Payments are simulated. Keep private details out of project listings.</p><button className="primary" disabled={busy}>Create account</button></form><a href={api+'/signout-with-chatgpt?return_to=/'} target="_top">Use another account</a></>:<p>Checking your account…</p>}</article></main>
+<article className="panel">{guest?<><h2>Sign in to Briefly</h2><GoogleButton/><p>Use your existing ChatGPT account or choose Google on the ChatGPT sign-in screen.</p><a className="primary" target="_top" href={external?hosted+'/signin-with-chatgpt?return_to=%2F%3Freturn-vercel':'/signin-with-chatgpt?return_to=/'}>Sign in with ChatGPT</a>{external&&<a href={hosted+'/'}>Open marketplace directly</a>}</>:problem?<button onClick={load}>Connection failed. Retry</button>:me===null?<><form onSubmit={e=>{e.preventDefault();const f=new FormData(e.currentTarget);act('join',Object.fromEntries(f),'Profile created')}}><h2>Join the marketplace</h2><label>Display name<input required maxLength={50} name="name" placeholder="Name visible to other members"/></label><label>Account type<select name="role" required defaultValue=""><option disabled value="">Select your role</option><option value="Student">Student — bid on assignments</option><option value="Client">Client — post assignments</option></select></label><p>Each sign-in has one permanent role. Payments are simulated. Keep private details out of project listings.</p><button className="primary" disabled={busy}>Create account</button></form>{usingGoogle()?<button className="link" onClick={googleLogout}>Use another account</button>:<><a href={api+'/signout-with-chatgpt?return_to=/'} target="_top">Use another account</a></>}</>:<p>Checking your account…</p>}</article></main>
 return <>
 <header><div className="wrap bar"><div className="brand"><img src="/favicon.svg" alt=""/>Briefly</div>
 <nav>{tabs.map((t,i)=><button key={t} className={tab===i?'active':''} onClick={()=>go(i)}>{t}</button>)}</nav>
@@ -87,7 +139,7 @@ return <>
 <section><h2>Learning resources</h2><a href="https://www.skillindiadigital.gov.in/" target="_blank" rel="noreferrer"><BookMarked size={18}/>Skill India Digital Hub</a></section></aside></div>
 <footer>Briefly · Shared marketplace · Payments are simulated</footer></main>
 <dialog ref={dialog} onCancel={()=>show('')} onClick={e=>{if(e.target===dialog.current)show('')}}><div className="panel" key={modal}><button aria-label="Close" className="close" onClick={()=>show('')}><X/></button>
-{modal==='profile'&&<><h2>{me.name}</h2><p>{me.role} account</p><p>Payments are simulated. No funds are transferred.</p><a href={api+'/signout-with-chatgpt?return_to=/'} target="_top">Sign out</a></>}
+{modal==='profile'&&<><h2>{me.name}</h2><p>{me.role} account</p><p>Payments are simulated. No funds are transferred.</p>{usingGoogle()?<button className="link" onClick={googleLogout}>Sign out</button>:<>{me.linked?<p>Google account linked</p>:<GoogleButton link/>}<a href={api+'/signout-with-chatgpt?return_to=/'} target="_top">Sign out</a></>}</>}
 {modal==='alerts'&&<><h2>Notifications</h2>{work.concat(jobs.filter(x=>x.state===1)).map(x=><button className="stat" key={x.id} onClick={()=>open(x)}>{x.title} · {x.state===1?'Bid pending':'Due '+date(x.due)}</button>)}{!jobs.some(x=>x.state>0&&x.state<4)&&<p>You're all caught up.</p>}</>}
 {modal==='wallet'&&<><h2>Earnings · {money(total)}</h2><p>Simulated payments</p>{jobs.filter(x=>x.state>=2).map(x=><button key={x.id} className="stat" onClick={()=>open(x)}>{x.title}<b>{money(x.bid*(x.state===4?1:.5))}</b></button>)}</>}
 <form onSubmit={submit}>

@@ -4,12 +4,13 @@ import {stripTypeScriptTypes} from 'node:module'
 import assert from 'node:assert/strict'
 const db = new DatabaseSync(':memory:')
 db.exec(readFileSync('drizzle/0001_market.sql','utf8'))
+db.exec(readFileSync('drizzle/0002_google.sql','utf8'))
 globalThis.env={DB:{prepare:sql=>({bind:(...args)=>{
  const s=db.prepare(sql)
  return {first:()=>s.get(...args),all:()=>({results:s.all(...args)}),run:()=>({meta:s.run(...args)})}
 }})}}
 const code=stripTypeScriptTypes(readFileSync('app/api/state/route.ts','utf8').replace(/^import .*cloudflare:workers.*$/m,''))
-const api=await import('data:text/javascript;base64,'+Buffer.from(code).toString('base64'))
+const api=await import('data:text/javascript;base64,'+Buffer.from(code.replace("'jose'",JSON.stringify(import.meta.resolve('jose')))).toString('base64'))
 async function run(user,body,status=200){
  const method=body?'POST':'GET'
  const r=await api[method](new Request('https://example.org/api/state',{method,headers:{'oai-authenticated-user-id':user,'content-type':'application/json'},body:JSON.stringify(body)}))
@@ -46,3 +47,25 @@ for(const origin of ['https://briefly-campus-1427.vercel.app','https://example.i
  const r=await api.OPTIONS(new Request(url,{method:'OPTIONS',headers:{origin}}))
  assert.equal(r.headers.get('access-control-allow-origin'),origin.endsWith('.vercel.app')?origin:null)
 }
+
+// Exercise verification against a temporary local key, without Google credentials.
+import {generateKeyPair,exportJWK,SignJWT} from 'jose'
+const {privateKey,publicKey}=await generateKeyPair('RS256')
+const jwk={...await exportJWK(publicKey),kid:'test',alg:'RS256'}
+globalThis.fetch=async()=>Response.json({keys:[jwk]})
+env.GOOGLE_CLIENT_ID='test.apps.googleusercontent.com'
+const origin='https://briefly-campus-1427.vercel.app'
+const credential=(aud,exp='5m')=>new SignJWT({})
+ .setProtectedHeader({alg:'RS256',kid:'test'}).setIssuer('https://accounts.google.com')
+ .setAudience(aud).setSubject('unit-test-user').setIssuedAt().setExpirationTime(exp).sign(privateKey)
+const lookup=token=>api.GET(new Request(url,{headers:{'x-briefly-google':token}}))
+assert.equal((await lookup('bad')).status,401)
+assert.equal((await lookup(await credential('different-client'))).status,401)
+assert.equal((await lookup(await credential(env.GOOGLE_CLIENT_ID,'-5m'))).status,401)
+const token=await credential(env.GOOGLE_CLIENT_ID)
+assert.equal((await (await lookup(token)).json()).me,null)
+const link=uid=>api.POST(new Request(url,{method:'POST',headers:{origin,'content-type':'application/json','oai-authenticated-user-id':uid},body:JSON.stringify({action:'linkGoogle',credential:token})}))
+assert.equal((await link('c')).status,200)
+assert.equal((await link('d')).status,409)
+assert.equal((await (await lookup(token)).json()).me.name,'c')
+console.log('Passed Google token and profile linking tests')

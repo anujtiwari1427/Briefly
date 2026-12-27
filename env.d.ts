@@ -1,1 +1,1 @@
-declare namespace Cloudflare { interface Env { DB: D1Database } }
+declare namespace Cloudflare { interface Env { GOOGLE_CLIENT_ID?: string; DB: D1Database } }

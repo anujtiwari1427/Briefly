@@ -15,3 +15,7 @@ Use Node 24, npm ci, then npm run build. Run node tests/market.mjs to exercise t
 The production deployment uses Vinext, Cloudflare D1 and the ChatGPT Sites identity gateway. The SQL migrations are in drizzle/. The API requires a verified identity from that gateway. Never expose the Worker directly with untrusted identity headers. GitHub stores the source. GitHub Pages alone cannot run the API or sign-in gateway.
 
 Vercel runs the React interface built by node vercel-build.mjs. The production origin is allowlisted for credentialed requests. The original site continues to handle sign-in and data. If the browser blocks cross-site cookies, it opens the marketplace directly on the authentication host.
+
+## Direct Google sign-in
+
+Register a Google Web application client with https://briefly-campus-1427.vercel.app as an authorized JavaScript origin. Set GOOGLE_CLIENT_ID on the marketplace Worker and redeploy the Worker. No client secret is used. The direct button appears only when configured. The Vercel function forwards the Google ID token to the Worker for verification. Sign-in lasts up to one hour. Existing ChatGPT users should link Google from their account before creating a separate profile. No automatic email matching is performed.

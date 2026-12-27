@@ -1,3 +1,4 @@
+import {createRemoteJWKSet,jwtVerify} from 'jose'
 import {env} from 'cloudflare:workers'
 export const dynamic='force-dynamic'
 const reply=(data:any,status=200)=>Response.json(data,{status,headers:{'Cache-Control':'private, no-store'}})
@@ -15,10 +16,31 @@ function cors(r:Request,response:Response){
  return response
 }
 export async function OPTIONS(r:Request){return cors(r,new Response(null,{status:204}))}
+const keys=createRemoteJWKSet(new URL('https://www.googleapis.com/oauth2/v3/certs'))
+async function googleSubject(token:string,clientId:string){
+ if(!clientId||!token||token.length>6500)return null
+ try{
+  const {payload}=await jwtVerify(token,keys,{
+   audience:clientId,issuer:['https://accounts.google.com','accounts.google.com'],
+   algorithms:['RS256'],requiredClaims:['exp','iat','sub'],maxTokenAge:'1h',clockTolerance:5
+  })
+  if(payload.azp&&payload.azp!==clientId)return null
+  return payload.sub&&payload.sub.length<=255?payload.sub:null
+ }catch{return null}
+}
 async function handle(r:Request){
- const uid=r.headers.get('oai-authenticated-user-id')
- if(!uid)return reply({error:'Sign in required'},401)
  const sql=(s:string,...params:any[])=>env.DB.prepare(s).bind(...params)
+ const clientId=env.GOOGLE_CLIENT_ID||''
+ if(r.method==='GET'&&new URL(r.url).searchParams.get('google')==='config')return reply({clientId})
+ let uid=r.headers.get('oai-authenticated-user-id')
+ const token=r.headers.get('x-briefly-google')
+ if(token!==null){
+  const sub=await googleSubject(token,clientId)
+  if(!sub)return reply({error:'Sign in with Google again.'},401)
+  const link:any=await sql('SELECT member FROM google_links WHERE subject=?',sub).first()
+  uid=link?.member||'google:'+sub
+ }
+ if(!uid)return reply({error:'Sign in required'},401)
  const me:any=await sql('SELECT name,role FROM members WHERE uid=?',uid).first()
  const client=me?.role==='Client'
  if(r.method==='GET'){
@@ -35,12 +57,20 @@ async function handle(r:Request){
    const offers=await sql('SELECT o.job,o.rowid AS ref,o.price,o.note,m.name FROM offers o JOIN jobs j ON o.job=j.id JOIN members m ON m.uid=o.student WHERE j.owner=? AND j.stage=0',uid).all()
    for(const j of results){j.offers=offers.results.filter((x:any)=>x.job===j.id);if(j.offers.length)j.state=1}
   }
+  if(!token)me.linked=!!await sql('SELECT 1 FROM google_links WHERE member=?',uid).first()
   return reply({me,jobs:results})
  }
  if(r.headers.get('content-type')!=='application/json'||(r.headers.get('sec-fetch-site')==='cross-site'&&r.headers.get('origin')!==web))return reply({},403)
  const body=await r.text()
  if(body.length>12000)return reply({},413)
  const f=JSON.parse(body),id=f.id,now=Date.now()
+ if(f.action==='linkGoogle'){
+  if(!me||token!==null||r.headers.get('origin')!==web||typeof f.credential!=='string')return reply({},403)
+  const subject=await googleSubject(f.credential,clientId)
+  if(!subject)return reply({error:'Google verification failed.'},403)
+  const linked=await sql('INSERT OR IGNORE INTO google_links(subject,member) SELECT ?,? WHERE NOT EXISTS(SELECT 1 FROM members WHERE uid=?)',subject,uid,'google:'+subject).run()
+  return linked.meta.changes?reply({ok:true}):reply({error:'One of these accounts already has a Google profile.'},409)
+ }
  let query
  if(!me){
   if(f.action==='join'&&['Client','Student'].includes(f.role)&&valid(f.name,50))query=sql('INSERT OR IGNORE INTO members VALUES(?,?,?)',uid,f.name.trim(),f.role)
