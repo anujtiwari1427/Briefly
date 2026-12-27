@@ -3,6 +3,18 @@ export const dynamic='force-dynamic'
 const reply=(data:any,status=200)=>Response.json(data,{status,headers:{'Cache-Control':'private, no-store'}})
 const valid=(s:any,n:number)=>typeof s==='string'&&s.trim()&&s.length<=n
 const price=(v:any)=>Number.isSafeInteger(v)&&v>0&&v<=10000000
+const web='https://briefly-campus-1427.vercel.app'
+function cors(r:Request,response:Response){
+ response.headers.set('Vary','Origin')
+ if(r.headers.get('origin')===web){
+  response.headers.set('Access-Control-Allow-Origin',web)
+  response.headers.set('Access-Control-Allow-Credentials','true')
+  response.headers.set('Access-Control-Allow-Methods','GET, POST, OPTIONS')
+  response.headers.set('Access-Control-Allow-Headers','Content-Type')
+ }
+ return response
+}
+export async function OPTIONS(r:Request){return cors(r,new Response(null,{status:204}))}
 async function handle(r:Request){
  const uid=r.headers.get('oai-authenticated-user-id')
  if(!uid)return reply({error:'Sign in required'},401)
@@ -25,7 +37,7 @@ async function handle(r:Request){
   }
   return reply({me,jobs:results})
  }
- if(r.headers.get('content-type')!=='application/json'||r.headers.get('sec-fetch-site')==='cross-site')return reply({},403)
+ if(r.headers.get('content-type')!=='application/json'||(r.headers.get('sec-fetch-site')==='cross-site'&&r.headers.get('origin')!==web))return reply({},403)
  const body=await r.text()
  if(body.length>12000)return reply({},413)
  const f=JSON.parse(body),id=f.id,now=Date.now()
@@ -50,5 +62,5 @@ async function handle(r:Request){
  const result=await query.run()
  return result.meta.changes?reply({ok:true}):reply({error:'This assignment changed or expired. Please refresh.'},409)
 }
-export async function GET(r:Request){return handle(r)}
-export async function POST(r:Request){try{return await handle(r)}catch{return reply({error:'Request failed. Check the details and retry.'},400)}}
+export async function GET(r:Request){return cors(r,await handle(r))}
+export async function POST(r:Request){try{return cors(r,await handle(r))}catch{return reply({error:'Request failed. Check the details and retry.'},400)}}

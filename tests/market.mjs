@@ -41,3 +41,8 @@ await run('c',deliver)
 await run('a',{action:'approve',id:1})
 assert.equal((await run('c'))[0].state,4)
 console.log('Passed account, ownership, privacy, bid and delivery checks')
+const url='https://example.org/api/state'
+for(const origin of ['https://briefly-campus-1427.vercel.app','https://example.invalid']){
+ const r=await api.OPTIONS(new Request(url,{method:'OPTIONS',headers:{origin}}))
+ assert.equal(r.headers.get('access-control-allow-origin'),origin.endsWith('.vercel.app')?origin:null)
+}
